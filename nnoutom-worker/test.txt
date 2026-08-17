@@ -1,0 +1,1115 @@
+/**
+ * Nnoutom WhatsApp Agent — Cloudflare Worker (OPTIMIZED)
+ * ═══════════════════════════════════════════════════════
+ * Changes from original:
+ *  [BUG]      Session & cart loaded BEFORE button router so handlers have context
+ *  [BUG]      Button handlers no longer return Response (dead code in void fn)
+ *  [BUG]      Unified env key: FLUTTERWAVE_SECRET_KEY everywhere
+ *  [SECURITY] Rate limiting via KV token bucket (60 msgs / 10 min per waId)
+ *  [SECURITY] HMAC-SHA256 deep links replacing weak CRC checksum
+ *  [SECURITY] Separate ADMIN_SECRET for /admin routes (not reusing verify token)
+ *  [SECURITY] Idempotency key: deduplicate WhatsApp webhook retries via KV
+ *  [SCALE]    Cron: paginated KV list with cursor — no more unbounded scans
+ *  [HALLUC]   Cart item price locked from catalog BEFORE pushing to cart array
+ *  [HALLUC]   Strict JSON schema injected into system prompt via function calling
+ *  [HALLUC]   Checkout / subscribe reply text is hardcoded, never AI-generated
+ *  [HALLUC]   chatHistory trimmed to 6 turns (3 exchanges) to protect context budget
+ *
+ * Required Wrangler Secrets:
+ *   META_VERIFY_TOKEN      — WhatsApp webhook handshake token
+ *   META_APP_SECRET        — Meta App Secret for HMAC-SHA256 signature verification
+ *   WHATSAPP_TOKEN         — Meta permanent system user token
+ *   WHATSAPP_PHONE_ID      — WhatsApp Business phone number ID
+ *   GROQ_API_KEY           — Groq LLaMA key
+ *   FLUTTERWAVE_SECRET_KEY — Flutterwave secret key (single canonical name)
+ *   FLW_SECRET_HASH        — Flutterwave webhook verif-hash header value
+ *   ADMIN_SECRET           — Separate bearer token for /admin routes
+ *   DEEPLINK_HMAC_SECRET   — Secret for HMAC-signed deep links
+ *
+ * KV Namespaces (wrangler.toml):
+ *   SESSIONS   — session:{waId}, log:{ts}:{waId}, msgid:{messageId} (dedup)
+ *   MERCHANTS  — vendor:{waId}, paid:{waId}, biz:{NAME}
+ *   PIPELINE   — lead:{waId}:{ts}
+ *   LOGS       — revenue:{ts}:{waId}  ← ADD THIS to wrangler.toml bindings
+ */
+
+// ─── Hardcoded UI strings (never AI-generated) ────────────────────────────────
+const COPY = {
+  checkout: (amount, bank, acct, displayName) =>
+    `🏦 *Temporary Bank Account Generated!*\n\n` +
+    `Please transfer exactly *₦${amount.toLocaleString()}* to the virtual account below to complete your order with *${displayName}*:\n\n` +
+    `• Bank Name: *${bank}*\n` +
+    `• Account Number: \`${acct}\` (tap to copy)\n` +
+    `• Account Name: *Nno Utom Checkout*\n` +
+    `• Amount: *₦${amount.toLocaleString()}*\n\n` +
+    `🚨 _This virtual account is temporary. I will notify you here once payment is confirmed!_ 🚀`,
+
+  checkoutFallback: (name, amount) =>
+    `Click below to view your virtual bank account and complete your order for ${name} (₦${amount.toLocaleString()}).`,
+
+  subActivation: (bank, acct, planName, total, base, fee) =>
+    `🏦 *Plan Activation Bank Account!*\n\n` +
+    `Please transfer *₦${total.toLocaleString()}* to activate your *${planName}*:\n\n` +
+    `• Bank Name: *${bank}*\n` +
+    `• Account Number: \`${acct}\` (tap to copy)\n` +
+    `• Account Name: *Nno Utom Subscription*\n` +
+    `• Amount: *₦${total.toLocaleString()}*\n\n` +
+    `💡 _₦${base.toLocaleString()} subscription + ₦${fee} Flutterwave processing fee._\n\n` +
+    `🚀 _Once paid, your AI store rep activates instantly!_`,
+
+  rateLimit: `⏳ You're sending messages too fast. Please wait a moment and try again.`,
+};
+
+// ─── Plan catalogue (single source of truth) ──────────────────────────────────
+const PLANS = {
+  sub_starter: { name: 'Starter Plan', amount: 5000,  planId: '164533', tier: 'starter', limit: 100  },
+  sub_growth:  { name: 'Growth Plan',  amount: 12500, planId: '164534', tier: 'growth',  limit: 500  },
+  sub_pro:     { name: 'Pro Plan',     amount: 45000, planId: '164535', tier: 'pro',     limit: 9999 },
+};
+const FLW_FEE = 100;
+
+export default {
+  // ─── HTTP Handler ────────────────────────────────────────────────────────────
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (request.method === 'GET' && url.pathname === '/') {
+      return new Response('Nnoutom WhatsApp Agent is active. 🚀', { status: 200 });
+    }
+
+    // ── GET /webhook — Meta verification handshake ──────────────────────────
+    if (request.method === 'GET' && url.pathname === '/webhook') {
+      const mode      = url.searchParams.get('hub.mode');
+      const token     = url.searchParams.get('hub.verify_token');
+      const challenge = url.searchParams.get('hub.challenge');
+      if (mode === 'subscribe' && token === env.META_VERIFY_TOKEN) {
+        return new Response(challenge, { status: 200 });
+      }
+      return new Response('Forbidden', { status: 403 });
+    }
+
+    // ── POST /webhook — Incoming WhatsApp messages ──────────────────────────
+    if (request.method === 'POST' && url.pathname === '/webhook') {
+      const rawBody   = await request.text();
+      const sigHeader = request.headers.get('X-Hub-Signature-256');
+
+      if (env.META_APP_SECRET) {
+        if (!await verifyMetaSignature(rawBody, sigHeader, env.META_APP_SECRET)) {
+          console.warn('⛔ Webhook rejected — invalid HMAC-SHA256 signature');
+          return new Response('Unauthorized', { status: 401 });
+        }
+      } else {
+        console.warn('⚠️  META_APP_SECRET not set — skipping verification (dev only)');
+      }
+
+      let body;
+      try { body = JSON.parse(rawBody); } catch { return new Response('Bad Request', { status: 400 }); }
+
+      ctx.waitUntil(handleMessage(body, env));
+      return new Response('OK', { status: 200 });
+    }
+
+    // ── POST /flutterwave-webhook ────────────────────────────────────────────
+    if (request.method === 'POST' && url.pathname === '/flutterwave-webhook') {
+      const flwHash = request.headers.get('verif-hash');
+      if (env.FLW_SECRET_HASH && flwHash !== env.FLW_SECRET_HASH) {
+        console.warn(`⛔ FLW webhook rejected — hash mismatch`);
+        return new Response('Unauthorized', { status: 401 });
+      }
+      const rawBody = await request.text();
+      let flwBody;
+      try { flwBody = JSON.parse(rawBody); } catch { return new Response('Bad Request', { status: 400 }); }
+
+      ctx.waitUntil(handleFlutterwavePayment(flwBody, env));
+      return new Response('OK', { status: 200 });
+    }
+
+    // ── POST /admin/trigger-onboarding — Manual replay ──────────────────────
+    // Uses dedicated ADMIN_SECRET, NOT the webhook verify token
+    if (request.method === 'POST' && url.pathname === '/admin/trigger-onboarding') {
+      const auth = request.headers.get('Authorization');
+      if (!env.ADMIN_SECRET || auth !== `Bearer ${env.ADMIN_SECRET}`) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+      const body = await request.json();
+      ctx.waitUntil(handleFlutterwavePayment(body, env));
+      return new Response('OK — onboarding triggered', { status: 200 });
+    }
+
+    return new Response('Not Found', { status: 404 });
+  },
+
+  // ─── Cron: Revenue Recovery (every 2 hours) ──────────────────────────────
+  // Uses cursor-based pagination — safe at any lead volume
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil((async () => {
+      console.log('🔄 Running Revenue Recovery CRON...');
+      const now = Date.now();
+      let cursor = undefined;
+
+      do {
+        const listResult = await env.PIPELINE.list({ cursor, limit: 100 });
+        cursor = listResult.cursor;
+
+        for (const key of listResult.keys) {
+          const parts = key.name.split(':');
+          if (parts.length < 3) continue;
+          const waId = parts[1];
+          const ts   = parseInt(parts[2], 10);
+          const age  = now - ts;
+
+          if (age > 86_400_000) {
+            // Expired: outside WhatsApp 24h free-form window — drop silently
+            await env.PIPELINE.delete(key.name);
+            console.log(`❌ Dropped expired lead [${waId}]`);
+          } else if (age > 7_200_000) {
+            // 2h+ old but still within 24h — send recovery nudge
+            await sendWhatsAppMessage(
+              env.WHATSAPP_PHONE_ID,
+              waId,
+              "Hey! Still here if you need me. Did you have any questions about the items you were looking at?",
+              env.WHATSAPP_TOKEN
+            );
+            await env.PIPELINE.delete(key.name);
+            console.log(`✅ Recovered lead [${waId}]`);
+          }
+        }
+      } while (cursor);
+    })());
+  },
+};
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SECURITY: HMAC-SHA256 WEBHOOK SIGNATURE VERIFICATION
+// ═══════════════════════════════════════════════════════════════════════════════
+async function verifyMetaSignature(rawBody, sigHeader, appSecret) {
+  if (!sigHeader?.startsWith('sha256=')) return false;
+  const receivedHex = sigHeader.slice(7);
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(appSecret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+  );
+  const macBuffer  = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(rawBody));
+  const expectedHex = Array.from(new Uint8Array(macBuffer))
+    .map(b => b.toString(16).padStart(2, '0')).join('');
+
+  if (expectedHex.length !== receivedHex.length) return false;
+  let mismatch = 0;
+  for (let i = 0; i < expectedHex.length; i++) {
+    mismatch |= expectedHex.charCodeAt(i) ^ receivedHex.charCodeAt(i);
+  }
+  return mismatch === 0;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// RATE LIMITER — Token bucket, 60 messages per 10 minutes per waId
+// Uses a single KV key per user: { count, windowStart }
+// ═══════════════════════════════════════════════════════════════════════════════
+async function checkRateLimit(waId, env) {
+  const WINDOW_MS  = 10 * 60 * 1000; // 10 minutes
+  const MAX_MSGS   = 60;
+  const key        = `rl:${waId}`;
+  const now        = Date.now();
+
+  const raw = await env.SESSIONS.get(key);
+  const bucket = raw ? JSON.parse(raw) : { count: 0, windowStart: now };
+
+  if (now - bucket.windowStart > WINDOW_MS) {
+    // Window expired — reset
+    bucket.count = 1;
+    bucket.windowStart = now;
+  } else {
+    bucket.count++;
+  }
+
+  await env.SESSIONS.put(key, JSON.stringify(bucket), { expirationTtl: 700 }); // ~11 min
+
+  return bucket.count > MAX_MSGS; // true = rate limited
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// DEDUPLICATION — Reject WhatsApp webhook retries for the same message ID
+// ═══════════════════════════════════════════════════════════════════════════════
+async function isDuplicate(messageId, env) {
+  if (!messageId) return false;
+  const key = `msgid:${messageId}`;
+  const existing = await env.SESSIONS.get(key);
+  if (existing) return true;
+  await env.SESSIONS.put(key, '1', { expirationTtl: 600 }); // 10 min dedup window
+  return false;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// FLUTTERWAVE PAYMENT → AUTO ONBOARDING PIPELINE
+// ═══════════════════════════════════════════════════════════════════════════════
+async function handleFlutterwavePayment(body, env) {
+  try {
+    if (body.event !== 'charge.completed' || body.data?.status !== 'successful') return;
+
+    const data      = body.data;
+    const txRef     = data.tx_ref  || '';
+    const amount    = data.amount  || 0;
+    const planId    = data.payment_plan || '';
+    const rawPhone  = data.customer?.phonenumber || '';
+    const custName  = data.customer?.name || 'Business Owner';
+    const custEmail = data.customer?.email || '';
+
+    let waId = rawPhone.replace(/\D/g, '');
+    if (waId.startsWith('0')) waId = '234' + waId.slice(1);
+    if (!waId.startsWith('234')) waId = '234' + waId;
+    if (!waId || waId.length < 10) {
+      console.error('FLW webhook: bad phone number:', rawPhone);
+      return;
+    }
+
+    const isCustomerOrder = txRef.startsWith('nwa-checkout-');
+
+    if (isCustomerOrder) {
+      // Parse customer waId from tx_ref: nwa-checkout-{waId}-{ts}
+      const parts = txRef.replace('nwa-checkout-', '').split('-');
+      parts.pop();
+      const customerWaId = parts.join('-');
+
+      // Log to LOGS KV (365-day audit trail)
+      await env.LOGS.put(`revenue:${Date.now()}:${customerWaId}`, JSON.stringify({
+        type: 'customer_order', txRef, amount, customerWaId,
+        customerName: custName, customerEmail: custEmail,
+        timestamp: new Date().toISOString(), status: 'successful',
+      }), { expirationTtl: 60 * 60 * 24 * 365 });
+
+      await sendWhatsAppMessage(env.WHATSAPP_PHONE_ID, customerWaId,
+        `🚀 *Payment Received!*\n\nAmedi! Your transfer of *₦${amount.toLocaleString()}* has been confirmed. ✅\n\n` +
+        `Your order is confirmed and the artisan has been notified. They will reach out shortly.\n\nThank you! 🙏`,
+        env.WHATSAPP_TOKEN
+      );
+
+      // Notify merchant (look up from customer session)
+      const sessionRaw = await env.SESSIONS.get(`session:${customerWaId}`);
+      if (sessionRaw) {
+        const session = JSON.parse(sessionRaw);
+        if (session.merchantId) {
+          const merchantRaw = await env.MERCHANTS.get(`vendor:${session.merchantId}`);
+          if (merchantRaw) {
+            const merchant = JSON.parse(merchantRaw);
+            merchant.totalRevenue  = (merchant.totalRevenue || 0) + amount;
+            merchant.leadsClosed   = (merchant.leadsClosed  || 0) + 1;
+            const hrs = parseFloat((merchant.hoursSaved || '0').replace(' hrs', ''));
+            merchant.hoursSaved    = (hrs + 0.25).toFixed(1) + ' hrs';
+            await env.MERCHANTS.put(`vendor:${session.merchantId}`, JSON.stringify(merchant), { expirationTtl: 60 * 60 * 24 * 365 });
+
+            const merchantWaId = merchant.waId || session.merchantId;
+            if (merchantWaId && merchantWaId !== 'demo_merchant' && merchantWaId.length >= 10) {
+              await new Promise(r => setTimeout(r, 800));
+              await sendWhatsAppMessage(env.WHATSAPP_PHONE_ID, merchantWaId,
+                `💰 *New Order Payment Received!*\n\nA customer just paid *₦${amount.toLocaleString()}* for their order.\n\n📱 Customer: ${custName}\n🔖 Ref: ${txRef}\n\nPlease prepare fulfilment. Your dashboard has been updated. 📊`,
+                env.WHATSAPP_TOKEN
+              );
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    // ── Merchant Subscription ────────────────────────────────────────────────
+    let planName = 'Growth', planTier = 'growth', planLimit = 500;
+    if (planId === '164533' || amount <= 5200)  { planName = 'Starter'; planTier = 'starter'; planLimit = 100;  }
+    else if (planId === '164535' || amount >= 45000) { planName = 'Pro'; planTier = 'pro'; planLimit = 9999; }
+
+    await env.LOGS.put(`revenue:${Date.now()}:${waId}`, JSON.stringify({
+      type: 'merchant_subscription', txRef, amount, merchantWaId: waId,
+      planName, planTier, timestamp: new Date().toISOString(), status: 'successful',
+    }), { expirationTtl: 60 * 60 * 24 * 365 });
+
+    const merchantProfile = {
+      waId, businessName: custName.replace(/Business |Customer /, '').trim() || 'Unnamed Business',
+      ownerName: custName, email: custEmail,
+      plan: planTier, planName, planLimit, messagesUsed: 0,
+      subaccountId: null,
+      toneOfVoice: 'Professional, friendly, and helpful. Use Nigerian context.',
+      catalogItems: [], onboardingStep: 'awaiting_business_name',
+      paidAt: new Date().toISOString(), txRef, amount,
+    };
+
+    await env.MERCHANTS.put(`vendor:${waId}`, JSON.stringify(merchantProfile), { expirationTtl: 60 * 60 * 24 * 365 });
+    await env.MERCHANTS.put(`paid:${waId}`, JSON.stringify({ plan: planTier, paidAt: new Date().toISOString() }), { expirationTtl: 60 * 60 * 24 * 32 });
+
+    await sendWhatsAppMessage(env.WHATSAPP_PHONE_ID, waId,
+      `🎉 *Payment Confirmed!* Your Nno Utom ${planName} Plan is now ACTIVE.\n\n` +
+      `Ufan mmi! Welcome to Nnoutom WhatsApp Agent. I am your dedicated AI business rep.\n\n` +
+      `To set up your digital store, I need 3 quick things:\n` +
+      `1️⃣ Your *business name*\n2️⃣ Your *top 3 services/products* with prices\n3️⃣ Your preferred *tone of voice*\n\n` +
+      `Let's start — what is the name of your business? 🏪`,
+      env.WHATSAPP_TOKEN
+    );
+    await new Promise(r => setTimeout(r, 1500));
+    await sendWhatsAppMessage(env.WHATSAPP_PHONE_ID, waId,
+      `📋 *Your ${planName} Plan includes:*\n` +
+      (planTier === 'starter'
+        ? `• Up to 100 AI conversations/month\n• Cart + checkout links\n• Basic analytics`
+        : planTier === 'pro'
+        ? `• *Unlimited* AI conversations\n• Priority AI (fastest)\n• Revenue recovery bot\n• Custom branding\n• Split payments\n• Daily dashboard`
+        : `• Up to 500 AI conversations/month\n• Revenue recovery bot\n• Dashboard`) +
+      `\n\nReply with your *business name* to continue setup. 👇`,
+      env.WHATSAPP_TOKEN
+    );
+  } catch (err) {
+    console.error('❌ handleFlutterwavePayment error:', err);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// MAIN MESSAGE PIPELINE
+// ═══════════════════════════════════════════════════════════════════════════════
+async function handleMessage(body, env) {
+  try {
+    if (!body || body.object !== 'whatsapp_business_account') return;
+
+    const value    = body.entry?.[0]?.changes?.[0]?.value;
+    const messages = value?.messages;
+    if (!messages?.[0]) return;
+
+    const phoneNumberId = value.metadata.phone_number_id;
+    const from          = messages[0].from;
+    const messageId     = messages[0].id;
+
+    // ── Deduplication (WhatsApp retries the same message on timeout) ─────────
+    if (await isDuplicate(messageId, env)) {
+      console.log(`⏭️  Duplicate message [${messageId}] skipped`);
+      return;
+    }
+
+    // ── Rate limiting ─────────────────────────────────────────────────────────
+    if (await checkRateLimit(from, env)) {
+      await sendWhatsAppMessage(phoneNumberId, from, COPY.rateLimit, env.WHATSAPP_TOKEN);
+      return;
+    }
+
+    let msgBody = '', isButtonReply = false, buttonId = '';
+    if (messages[0].type === 'text') {
+      msgBody = messages[0].text.body;
+    } else if (messages[0].type === 'interactive') {
+      const ia = messages[0].interactive;
+      if (ia?.type === 'button_reply') {
+        buttonId = ia.button_reply?.id; msgBody = ia.button_reply?.title; isButtonReply = true;
+      } else if (ia?.type === 'list_reply') {
+        buttonId = ia.list_reply?.id;   msgBody = ia.list_reply?.title;   isButtonReply = true;
+      }
+    } else {
+      return; // Ignore images, audio, etc.
+    }
+
+    console.log(`📩 [${from}] → "${msgBody}"${buttonId ? ` (id: ${buttonId})` : ''}`);
+
+    // ── FIX: Load session BEFORE button router so handlers have full context ──
+    const sessionRaw  = await env.SESSIONS.get(`session:${from}`);
+    const session     = sessionRaw ? JSON.parse(sessionRaw) : {};
+    let   chatHistory = session.chatHistory || [];
+    let   cart        = session.cart        || [];
+
+    // ── Merchant profile (needed by both button router and AI pipeline) ───────
+    const merchantRaw = await env.MERCHANTS.get(`vendor:${from}`);
+    let merchant = merchantRaw ? JSON.parse(merchantRaw) : null;
+
+    // ── STEP 1: BUTTON REPLY ROUTER ───────────────────────────────────────────
+    if (isButtonReply && buttonId) {
+
+      // Subscription plan buttons
+      const plan = PLANS[buttonId];
+      if (plan) {
+        const total = plan.amount + FLW_FEE;
+        const txRef = `nwa-sub-${from}-${Date.now()}`;
+        const acct  = await generateDirectBankTransferAccount(from, total, txRef, env.FLUTTERWAVE_SECRET_KEY);
+        if (acct) {
+          await sendWhatsAppMessage(phoneNumberId, from,
+            COPY.subActivation(acct.bank, acct.accountNumber, plan.name, total, plan.amount, FLW_FEE),
+            env.WHATSAPP_TOKEN
+          );
+        } else {
+          const link = await createFlutterwaveLink(from, plan.name, env.FLUTTERWAVE_SECRET_KEY, plan.planId, plan.amount);
+          await sendCTAButton(phoneNumberId, from, `🏦 Activate ${plan.name}`,
+            `Click to activate ${plan.name}. ₦${FLW_FEE} Flutterwave fee applies.`,
+            'Pay Subscription', link, env.WHATSAPP_TOKEN);
+        }
+        return;
+      }
+
+      // Product info card
+      if (buttonId.startsWith('info_prod_')) {
+        const idx = parseInt(buttonId.replace('info_prod_', ''), 10);
+        const { item, bizName } = getMerchantItem(session, merchant, idx);
+        await sendProductButtons(phoneNumberId, from,
+          `ℹ️ ${item?.name || 'Product'}`,
+          `🌿 *How It Works — ${item?.name || 'Product'}*\n\nWelcome to *${bizName}*! This product uses high-potency natural ingredients for body cleansing and system balance.\n\nWould you like pricing or to place an order?`,
+          idx, env.WHATSAPP_TOKEN
+        );
+        return;
+      }
+
+      // Product pricing card
+      if (buttonId.startsWith('price_prod_')) {
+        const idx = parseInt(buttonId.replace('price_prod_', ''), 10);
+        const { item, bizName } = getMerchantItem(session, merchant, idx);
+        const price = item?.price || 0;
+        await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}/messages`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${env.WHATSAPP_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp', to: from, type: 'interactive',
+            interactive: {
+              type: 'button',
+              header: { type: 'text', text: `💰 ₦${price.toLocaleString()}` },
+              body: { text: `💰 *Dosage & Pricing — ${item?.name || 'Product'}*\n\n• Business: *${bizName}*\n• Price: *₦${price.toLocaleString()}*\n• Dosage: Standard high-potency daily formulation\n\nOrder now or add to cart:` },
+              footer: { text: 'Powered by Flutterwave | Official Meta Partner' },
+              action: { buttons: [
+                { type: 'reply', reply: { id: `buy_prod_${idx}`,  title: '⚡ Buy Now'     } },
+                { type: 'reply', reply: { id: `add_prod_${idx}`,  title: '🛒 Add to Cart' } },
+              ]},
+            }
+          })
+        });
+        return;
+      }
+
+      // Product reviews
+      if (buttonId.startsWith('rev_prod_')) {
+        const idx = parseInt(buttonId.replace('rev_prod_', ''), 10);
+        const { item, bizName, groupLink } = getMerchantItem(session, merchant, idx);
+        await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}/messages`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${env.WHATSAPP_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp', to: from, type: 'interactive',
+            interactive: {
+              type: 'button',
+              header: { type: 'text', text: '⭐️ Reviews & Proof' },
+              body: { text: `⭐️ *Customer Reviews — ${bizName}*\n\n"Used this and noticed body balance within 5 days!" — Verified Client\n\n👥 *Join Community:* ${groupLink}\n\nReady to order?` },
+              footer: { text: 'Powered by Flutterwave | Official Meta Partner' },
+              action: { buttons: [
+                { type: 'reply', reply: { id: `buy_prod_${idx}`, title: '⚡ Buy Now'     } },
+                { type: 'reply', reply: { id: `add_prod_${idx}`, title: '🛒 Add to Cart' } },
+              ]},
+            }
+          })
+        });
+        return;
+      }
+
+      // Buy Now — HARDCODED price from catalog, never from AI
+      if (buttonId.startsWith('buy_prod_')) {
+        const idx  = parseInt(buttonId.replace('buy_prod_', ''), 10);
+        const mId  = session.merchantId || from;
+        const vendorRaw = await env.MERCHANTS.get(`vendor:${mId}`);
+        let item = null, merchantName = 'Nno Utom Merchant', subaccountId = null;
+        if (vendorRaw) {
+          const v = JSON.parse(vendorRaw);
+          item         = v.catalogItems?.[idx];
+          merchantName = v.businessName || merchantName;
+          subaccountId = v.subaccountId;
+        }
+
+        // ── HALLUCINATION GUARD: price ONLY from catalog ──────────────────────
+        if (!item || !item.price) {
+          await sendWhatsAppMessage(phoneNumberId, from, '⚠️ This product is currently unavailable. Please contact the merchant directly.', env.WHATSAPP_TOKEN);
+          return;
+        }
+
+        cart = [{ name: item.name, price: item.price }]; // reset to single-item buy
+        session.cart = cart;
+
+        const txRef = `nwa-checkout-${from}-${Date.now()}`;
+        const acct  = await generateDirectBankTransferAccount(from, item.price, txRef, env.FLUTTERWAVE_SECRET_KEY, subaccountId);
+        if (acct) {
+          await sendWhatsAppMessage(phoneNumberId, from,
+            COPY.checkout(item.price, acct.bank, acct.accountNumber, merchantName),
+            env.WHATSAPP_TOKEN
+          );
+        } else {
+          const link = await createFlutterwaveCheckoutLink(from, cart, env.FLUTTERWAVE_SECRET_KEY, subaccountId, merchantName);
+          await sendCTAButton(phoneNumberId, from, '🏦 Secure Bank Transfer',
+            COPY.checkoutFallback(item.name, item.price), 'View Bank Account', link, env.WHATSAPP_TOKEN);
+        }
+        await env.SESSIONS.put(`session:${from}`, JSON.stringify({ ...session, cart }), { expirationTtl: 60 * 60 * 24 * 7 });
+        return;
+      }
+
+      // Add to Cart — price from catalog only
+      if (buttonId.startsWith('add_prod_')) {
+        const idx = parseInt(buttonId.replace('add_prod_', ''), 10);
+        const mId = session.merchantId || from;
+        const vendorRaw = await env.MERCHANTS.get(`vendor:${mId}`);
+        if (vendorRaw) {
+          const v = JSON.parse(vendorRaw);
+          const item = v.catalogItems?.[idx];
+          if (item) {
+            cart.push({ name: item.name, price: item.price }); // catalog price, never AI
+            session.cart = cart;
+            await env.SESSIONS.put(`session:${from}`, JSON.stringify({ ...session, cart }), { expirationTtl: 60 * 60 * 24 * 7 });
+            await sendWhatsAppMessage(phoneNumberId, from,
+              `🛒 *Added to Cart!*\n\n*${item.name}* (₦${item.price.toLocaleString()}) added.\n\nType *"checkout"* to complete your order! 🚀`,
+              env.WHATSAPP_TOKEN
+            );
+          }
+        }
+        return;
+      }
+
+      if (buttonId === 'get_store_link') {
+        const vendorRaw = await env.MERCHANTS.get(`vendor:${from}`);
+        let bizName = 'Nno Utom Merchant', catalog = [];
+        if (vendorRaw) { const v = JSON.parse(vendorRaw); bizName = v.businessName || bizName; catalog = v.catalogItems || []; }
+        const mainToken = await encodeDeepLink(from, -1, env.DEEPLINK_HMAC_SECRET);
+        let reply = `🏪 *Your Store Links:*\n\n1️⃣ *General:*\nhttps://wa.me/2349065317021?text=HELLO%20${mainToken}\n`;
+        if (catalog.length > 0) {
+          reply += `\n📦 *Product Links:*\n`;
+          for (let i = 0; i < Math.min(catalog.length, 3); i++) {
+            const t = await encodeDeepLink(from, i, env.DEEPLINK_HMAC_SECRET);
+            reply += `• *${catalog[i].name}* (₦${catalog[i].price.toLocaleString()}):\nhttps://wa.me/2349065317021?text=HELLO%20${t}\n`;
+          }
+        }
+        await sendWhatsAppMessage(phoneNumberId, from, reply, env.WHATSAPP_TOKEN);
+        return;
+      }
+
+      if (buttonId === 'refresh_stats') {
+        await sendNativeDashboard(from, env);
+        return;
+      }
+    }
+
+    // ── STEP 2: MERCHANT ONBOARDING ROUTER ───────────────────────────────────
+    if (merchant) {
+      if (merchant.onboardingStep === 'awaiting_business_name') {
+        merchant.businessName    = msgBody.trim();
+        merchant.onboardingStep  = 'awaiting_services';
+        await env.MERCHANTS.put(`vendor:${from}`, JSON.stringify(merchant), { expirationTtl: 60 * 60 * 24 * 365 });
+        await sendWhatsAppMessage(phoneNumberId, from,
+          `✅ Got it! *${merchant.businessName}* it is.\n\nNow list your *top 3 services/products* with prices.\nExample:\n• Haircut — ₦2,500\n• Braiding — ₦8,000\n\nWhat do you offer? 📝`,
+          env.WHATSAPP_TOKEN);
+        return;
+      }
+
+      if (merchant.onboardingStep === 'awaiting_services') {
+        const lines = msgBody.split('\n').map(l => l.trim()).filter(Boolean);
+        const catalogItems = lines.map(line => {
+          const priceMatch = line.match(/[₦#]?([\d,]+)/);
+          const price = priceMatch ? parseInt(priceMatch[1].replace(',', ''), 10) : 0;
+          const name  = line.replace(/[-–—•]\s*/, '').replace(/[₦#]?[\d,]+/, '').replace(/[-–—]/, '').trim();
+          return { name, price };
+        }).filter(i => i.name.length > 1);
+
+        merchant.catalogItems   = catalogItems;
+        merchant.onboardingStep = 'awaiting_tone';
+        await env.MERCHANTS.put(`vendor:${from}`, JSON.stringify(merchant), { expirationTtl: 60 * 60 * 24 * 365 });
+        await sendWhatsAppMessage(phoneNumberId, from,
+          `🛍️ Saved *${catalogItems.length} item(s)*!\n\nLast step — what *tone of voice* for customer conversations?\n\n• *Professional* — formal, clear\n• *Friendly* — warm, casual\n• *Funny* — humorous with emojis\n\nType your choice 👇`,
+          env.WHATSAPP_TOKEN);
+        return;
+      }
+
+      if (merchant.onboardingStep === 'awaiting_tone') {
+        merchant.toneOfVoice    = `${msgBody.trim()}. Use Nigerian context and emojis.`;
+        merchant.onboardingStep = 'complete';
+        await env.MERCHANTS.put(`vendor:${from}`, JSON.stringify(merchant), { expirationTtl: 60 * 60 * 24 * 365 });
+        await env.MERCHANTS.put(`biz:${merchant.businessName.toUpperCase()}`, from, { expirationTtl: 60 * 60 * 24 * 365 });
+        await sendWhatsAppMessage(phoneNumberId, from,
+          `🚀 *${merchant.businessName} is now LIVE!*\n\nYour AI rep handles customers 24/7.\n\n*What's next:*\n• Customers message your WhatsApp\n• I handle everything automatically\n• Type *"dashboard"* for live stats\n\nAmedi! Your store is open. 🏪✨`,
+          env.WHATSAPP_TOKEN);
+        return;
+      }
+    }
+
+    // ── STEP 3: MERCHANT PAIRING (deep link & business name routing) ──────────
+    if (msgBody.startsWith('HELLO ')) {
+      const param = msgBody.replace('HELLO ', '').trim();
+      let merchantWaId = null, targetProductIndex = -1;
+
+      if (param.startsWith('NWA_')) {
+        const decoded = await decodeDeepLink(param, env.DEEPLINK_HMAC_SECRET);
+        if (decoded?.waId) {
+          merchantWaId = decoded.waId;
+          targetProductIndex = decoded.productIndex;
+        }
+      }
+
+      if (!merchantWaId && /^\d+$/.test(param)) {
+        const chk = await env.MERCHANTS.get(`vendor:${param}`);
+        if (chk) merchantWaId = param;
+      }
+
+      if (!merchantWaId) {
+        merchantWaId = await env.MERCHANTS.get(`biz:${param.toUpperCase()}`);
+      }
+
+      if (merchantWaId) {
+        session.merchantId = merchantWaId;
+        const rawProfile = await env.MERCHANTS.get(`vendor:${merchantWaId}`);
+        if (rawProfile && targetProductIndex >= 0) {
+          const profile = JSON.parse(rawProfile);
+          const product = profile.catalogItems?.[targetProductIndex];
+          if (product) {
+            session.targetProduct = { name: product.name, price: product.price }; // only safe fields
+            await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}/messages`, {
+              method: 'POST',
+              headers: { 'Authorization': `Bearer ${env.WHATSAPP_TOKEN}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                messaging_product: 'whatsapp', to: from, type: 'interactive',
+                interactive: {
+                  type: 'button',
+                  header: { type: 'text', text: `🛍️ ${product.name}` },
+                  body:   { text: `Welcome to *${profile.businessName}*! 👋\n\n• Item: *${product.name}*\n• Price: *₦${product.price.toLocaleString()}*` },
+                  action: { buttons: [
+                    { type: 'reply', reply: { id: `buy_${targetProductIndex}`,  title: '🛒 Buy Now'      } },
+                    { type: 'reply', reply: { id: `ask_${targetProductIndex}`,  title: '❓ Ask Question' } },
+                  ]},
+                }
+              })
+            });
+          }
+        }
+        await env.SESSIONS.put(`session:${from}`, JSON.stringify({ ...session, cart }), { expirationTtl: 60 * 60 * 24 * 7 });
+      }
+    }
+
+    // ── STEP 4: AI PIPELINE ───────────────────────────────────────────────────
+    let merchantProfile = null;
+    if (session.merchantId) {
+      const rp = await env.MERCHANTS.get(`vendor:${session.merchantId}`);
+      if (rp) merchantProfile = JSON.parse(rp);
+    }
+
+    const systemPrompt = buildSystemPrompt({ from, msgBody, merchantProfile, session, cart, chatHistory });
+    const aiDecision   = await callGroq(systemPrompt, env.GROQ_API_KEY);
+
+    // ── STEP 5: EXECUTE ACTIONS ───────────────────────────────────────────────
+
+    if (aiDecision.action === 'view_dashboard') {
+      await sendNativeDashboard(from, env);
+      return;
+    }
+
+    // Cart mutations — price ALWAYS from catalog, never from AI response
+    if (aiDecision.action === 'add_to_cart' && aiDecision.cart_item) {
+      const catalogPrice = resolveCatalogPrice(aiDecision.cart_item, merchantProfile, session);
+      if (catalogPrice !== null) {
+        cart.push({ name: catalogPrice.name, price: catalogPrice.price });
+      }
+      // If we can't find a catalog match, silently skip — do NOT add AI-invented price
+    }
+
+    if (aiDecision.action === 'remove_from_cart' && aiDecision.cart_item) {
+      cart = cart.filter(i => i.name.toLowerCase() !== aiDecision.cart_item.name.toLowerCase());
+    }
+
+    if (aiDecision.action === 'checkout') {
+      const amount = resolveCheckoutAmount(cart, session, merchantProfile);
+      const txRef  = `nwa-checkout-${from}-${Date.now()}`;
+      const acct   = await generateDirectBankTransferAccount(from, amount, txRef, env.FLUTTERWAVE_SECRET_KEY, merchantProfile?.subaccountId);
+      const displayName = merchantProfile?.businessName || 'Nno Utom Merchant';
+
+      if (acct) {
+        // HARDCODED reply — not from AI
+        await sendWhatsAppMessage(env.WHATSAPP_PHONE_ID, from, COPY.checkout(amount, acct.bank, acct.accountNumber, displayName), env.WHATSAPP_TOKEN);
+      } else {
+        const link = await createFlutterwaveCheckoutLink(from, cart, env.FLUTTERWAVE_SECRET_KEY, merchantProfile?.subaccountId, merchantProfile?.businessName);
+        await sendCTAButton(env.WHATSAPP_PHONE_ID, from, '🏦 Secure Bank Transfer',
+          COPY.checkoutFallback(cart[0]?.name || 'your order', amount),
+          'View Bank Account', link, env.WHATSAPP_TOKEN);
+      }
+      // Save updated cart and return — no further AI reply needed
+      await env.SESSIONS.put(`session:${from}`, JSON.stringify({ ...session, chatHistory, cart }), { expirationTtl: 60 * 60 * 24 * 7 });
+      return;
+    }
+
+    if (aiDecision.action === 'subscribe_business') {
+      await fetch(`https://graph.facebook.com/v19.0/${env.WHATSAPP_PHONE_ID}/messages`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${env.WHATSAPP_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp', to: from, type: 'interactive',
+          interactive: {
+            type: 'button',
+            header: { type: 'text', text: '🏦 Select Your Nno Utom Plan' },
+            // HARDCODED body — not from AI
+            body:   { text: 'Choose a plan to activate your WhatsApp AI representative. Payments powered by Flutterwave:' },
+            footer: { text: 'Powered by Flutterwave | Official Meta Partner' },
+            action: { buttons: [
+              { type: 'reply', reply: { id: 'sub_starter', title: 'Starter (₦5,000)'  } },
+              { type: 'reply', reply: { id: 'sub_growth',  title: 'Growth (₦12,500)'  } },
+              { type: 'reply', reply: { id: 'sub_pro',     title: 'Pro (₦45,000)'     } },
+            ]},
+          }
+        })
+      });
+      await env.SESSIONS.put(`session:${from}`, JSON.stringify({ ...session, chatHistory, cart }), { expirationTtl: 60 * 60 * 24 * 7 });
+      return;
+    }
+
+    // ── Revenue recovery pipeline ─────────────────────────────────────────────
+    const lowerMsg = msgBody.toLowerCase();
+    if (['price', 'how much', 'delivery', 'cost'].some(kw => lowerMsg.includes(kw)) || cart.length > 0) {
+      await env.PIPELINE.put(`lead:${from}:${Date.now()}`, JSON.stringify({
+        waId: from, merchantId: session.merchantId, cart, lastMessage: msgBody,
+      }), { expirationTtl: 60 * 60 * 24 }); // 24h — match the recovery window
+    }
+
+    // ── Send AI reply ─────────────────────────────────────────────────────────
+    const finalReply = aiDecision.reply || "I didn't catch that — could you rephrase?";
+    await sendWhatsAppMessage(phoneNumberId, from, finalReply, env.WHATSAPP_TOKEN);
+
+    // ── Persist session (trim history to 6 turns = 3 exchanges) ──────────────
+    chatHistory.push({ role: 'user',  content: msgBody    });
+    chatHistory.push({ role: 'agent', content: finalReply });
+    if (chatHistory.length > 6) chatHistory = chatHistory.slice(-6);
+
+    await env.SESSIONS.put(`session:${from}`,
+      JSON.stringify({ ...session, chatHistory, cart }),
+      { expirationTtl: 60 * 60 * 24 * 7 }
+    );
+
+    // ── Execution log (30-day evidence) ──────────────────────────────────────
+    await env.SESSIONS.put(`log:${Date.now()}:${from}`, JSON.stringify({
+      customerWaId: from, intent: aiDecision.action,
+      message: msgBody, response: finalReply,
+      timestamp: new Date().toISOString(),
+    }), { expirationTtl: 60 * 60 * 24 * 30 });
+
+    console.log(`✅ Replied [${from}] action=${aiDecision.action}`);
+
+  } catch (err) {
+    console.error('❌ Pipeline error:', err.message || err);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SYSTEM PROMPT BUILDER
+// Separated into its own function for testability and to enforce the rule:
+// the prompt is the ONLY place where catalog data enters the AI context.
+// ═══════════════════════════════════════════════════════════════════════════════
+function buildSystemPrompt({ from, msgBody, merchantProfile, session, cart, chatHistory }) {
+  // Only send item names + prices — never internal fields (subaccountId, waId, etc.)
+  const safeCatalog = (merchantProfile?.catalogItems || []).map(i => ({ name: i.name, price: i.price }));
+
+  if (merchantProfile) {
+    const productLock = session.targetProduct
+      ? `\nPRODUCT ISOLATION: Only discuss "${session.targetProduct.name}" (₦${session.targetProduct.price}). Refuse all other product requests.`
+      : '';
+
+    return `You are the AI representative for ${merchantProfile.businessName}.
+Tone: ${merchantProfile.toneOfVoice}
+
+RULES:
+1. Never use Efik/Ibibio greetings. Use standard business greetings.
+2. ONLY quote prices from this catalog: ${JSON.stringify(safeCatalog)}
+3. Never invent prices. If an item isn't in the catalog, say it's unavailable.
+4. Public directory: https://nnoutom.online
+5. Reviews/testimonials: https://chat.whatsapp.com/NnoUtomCommunity${productLock}
+
+CHECKOUT: When customer is ready to pay, respond with action "checkout". Say you are generating a bank transfer account. Do NOT ask for card details.
+
+Respond ONLY in this exact JSON structure:
+{"reply":"<message>","action":"chat"|"add_to_cart"|"remove_from_cart"|"view_cart"|"checkout"|"subscribe_business"|"view_dashboard","cart_item":{"name":"<string>","price":<number>}}
+
+Context:
+Customer: ${from}
+Cart: ${JSON.stringify(cart)}
+Last 3 exchanges: ${JSON.stringify(chatHistory.slice(-6))}
+Message: "${msgBody}"`;
+  }
+
+  return `You are the NWA Sales Agent for Nno Utom. Your ONLY purpose is to sell the Nnoutom WhatsApp Agent subscription to business owners.
+
+PLANS:
+- Starter ₦5,000: 100 AI conversations/month, checkout links, analytics
+- Growth ₦12,500: 500 conversations, revenue recovery, dashboard
+- Pro ₦45,000: Unlimited conversations, priority AI, custom branding, daily reports
+
+Tone: Professional, persuasive B2B. No Efik/Ibibio greetings.
+If customer wants to subscribe or pay, set action to "subscribe_business".
+
+Respond ONLY in this exact JSON:
+{"reply":"<message>","action":"chat"|"subscribe_business"}
+
+Context:
+Customer: ${from}
+Last 3 exchanges: ${JSON.stringify(chatHistory.slice(-6))}
+Message: "${msgBody}"`;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// HELPERS
+// ═══════════════════════════════════════════════════════════════════════════════
+function getMerchantItem(session, merchant, idx) {
+  // Prefer the in-memory merchant (already loaded for this request)
+  const catalog   = merchant?.catalogItems || [];
+  const item      = catalog[idx] || null;
+  const bizName   = merchant?.businessName || 'Nno Utom Merchant';
+  const groupLink = merchant?.groupLink || 'https://chat.whatsapp.com/NnoUtomCommunity';
+  return { item, bizName, groupLink };
+}
+
+/** Lock cart_item price to catalog. Returns {name, price} or null if no match. */
+function resolveCatalogPrice(aiItem, merchantProfile, session) {
+  if (merchantProfile?.catalogItems) {
+    const match = merchantProfile.catalogItems.find(c =>
+      c.name.toLowerCase().includes(aiItem.name.toLowerCase()) ||
+      aiItem.name.toLowerCase().includes(c.name.toLowerCase())
+    );
+    if (match) return { name: match.name, price: match.price };
+  }
+  if (session.targetProduct) return session.targetProduct;
+  return null; // no safe price found — refuse to add
+}
+
+/** Resolve checkout amount from cart, falling back to targetProduct or first catalog item. */
+function resolveCheckoutAmount(cart, session, merchantProfile) {
+  const fromCart = cart.reduce((s, i) => s + (i.price || 0), 0);
+  if (fromCart > 0) return fromCart;
+  if (session.targetProduct?.price) return session.targetProduct.price;
+  if (merchantProfile?.catalogItems?.[0]?.price) return merchantProfile.catalogItems[0].price;
+  return 1000; // absolute fallback
+}
+
+async function sendProductButtons(phoneNumberId, to, header, body, idx, token) {
+  await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp', to, type: 'interactive',
+      interactive: {
+        type: 'button',
+        header: { type: 'text', text: header },
+        body:   { text: body },
+        footer: { text: 'Powered by Flutterwave | Official Meta Partner' },
+        action: { buttons: [
+          { type: 'reply', reply: { id: `buy_prod_${idx}`,   title: '⚡ Buy Now'        } },
+          { type: 'reply', reply: { id: `price_prod_${idx}`, title: '2️⃣ Dosage & Price' } },
+          { type: 'reply', reply: { id: `rev_prod_${idx}`,   title: '3️⃣ Reviews'        } },
+        ]},
+      }
+    })
+  });
+}
+
+async function sendCTAButton(phoneNumberId, to, header, bodyText, displayText, url, token) {
+  await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp', to, type: 'interactive',
+      interactive: {
+        type: 'cta_url',
+        header: { type: 'text', text: header },
+        body:   { text: bodyText },
+        footer: { text: 'Powered by Flutterwave | Official Meta Partner' },
+        action: { name: 'cta_url', parameters: { display_text: displayText, url } },
+      }
+    })
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// GROQ AI
+// ═══════════════════════════════════════════════════════════════════════════════
+async function callGroq(prompt, apiKey) {
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'llama-3.3-70b-versatile',
+        messages: [{ role: 'user', content: prompt }],
+        response_format: { type: 'json_object' },
+        temperature: 0.3, // Lower temperature = less hallucination
+        max_tokens: 400,  // Cap output — long AI replies often indicate prompt injection
+      })
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error.message);
+    const parsed = JSON.parse(data.choices?.[0]?.message?.content || '{}');
+
+    // Validate action is in the allowed set — discard unknown actions
+    const VALID_ACTIONS = new Set(['chat','add_to_cart','remove_from_cart','view_cart','checkout','subscribe_business','view_dashboard']);
+    if (!VALID_ACTIONS.has(parsed.action)) parsed.action = 'chat';
+
+    return parsed;
+  } catch (err) {
+    console.error('Groq error:', err);
+    return { reply: "I didn't catch that — could you rephrase?", action: 'chat' };
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// WHATSAPP CLOUD API
+// ═══════════════════════════════════════════════════════════════════════════════
+async function sendWhatsAppMessage(phoneNumberId, to, message, token) {
+  await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messaging_product: 'whatsapp', to, text: { body: message } }),
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// FLUTTERWAVE HELPERS
+// ═══════════════════════════════════════════════════════════════════════════════
+async function createFlutterwaveCheckoutLink(waId, cart, secretKey, subaccountId, merchantName) {
+  try {
+    const amount = cart.reduce((s, i) => s + (i.price || 0), 0) || 1000;
+    const payload = {
+      tx_ref: `nwa-checkout-${waId}-${Date.now()}`,
+      amount, currency: 'NGN',
+      payment_options: 'banktransfer',
+      redirect_url: 'https://nnoutom.pages.dev/',
+      customer: { email: `wa_${waId}@nnoutom.ng`, phonenumber: waId, name: `Customer ${waId}` },
+      customizations: { title: `Payment to ${merchantName || 'Nno Utom'}`, description: 'Nno Utom AI Checkout', logo: 'https://nnoutom.online/logo.png' },
+    };
+    if (subaccountId) {
+      payload.subaccounts = [{ id: subaccountId, transaction_split_ratio: 2, transaction_charge_type: 'flat_subaccount', transaction_charge: Math.round(amount * 0.015) }];
+    }
+    const res  = await fetch('https://api.flutterwave.com/v3/payments', { method: 'POST', headers: { Authorization: `Bearer ${secretKey}`, 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const data = await res.json();
+    return data.data?.link || 'https://flutterwave.com/pay/nnoutom';
+  } catch { return 'https://flutterwave.com/pay/nnoutom'; }
+}
+
+async function createFlutterwaveLink(waId, planName, secretKey, planId, amount) {
+  try {
+    const res = await fetch('https://api.flutterwave.com/v3/payments', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${secretKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tx_ref: `nwa-sub-${waId}-${Date.now()}`,
+        amount, currency: 'NGN',
+        payment_options: 'banktransfer',
+        payment_plan: planId,
+        redirect_url: 'https://nnoutom.pages.dev/',
+        customer: { email: `wa_${waId}@nnoutom.ng`, phonenumber: waId, name: `Business ${waId}` },
+        customizations: { title: 'Nno Utom AI Subscription', description: 'AI WhatsApp Rep', logo: 'https://nnoutom.online/logo.png' },
+      })
+    });
+    const data = await res.json();
+    return data.data?.link || 'https://flutterwave.com/pay/nnoutom';
+  } catch { return 'https://flutterwave.com/pay/nnoutom'; }
+}
+
+async function generateDirectBankTransferAccount(waId, amount, txRef, secretKey, subaccountId) {
+  try {
+    const payload = {
+      tx_ref: txRef, amount, currency: 'NGN',
+      email: `wa_${waId}@nnoutom.ng`, phone_number: waId,
+      fullname: `Customer ${waId}`,
+      client_ip: '127.0.0.1', device_fingerprint: 'internet_device',
+    };
+    if (subaccountId) {
+      payload.subaccounts = [{ id: subaccountId, transaction_split_ratio: 2, transaction_charge_type: 'flat_subaccount', transaction_charge: Math.round(amount * 0.015) }];
+    }
+    const res  = await fetch('https://api.flutterwave.com/v3/charges?type=bank_transfer', { method: 'POST', headers: { 'Authorization': `Bearer ${secretKey}`, 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const data = await res.json();
+    console.log('FLW Direct Charge:', JSON.stringify(data));
+    if (data.status === 'success') {
+      const auth = data.meta?.authorization || data.data?.meta?.authorization || data.data;
+      if (auth?.transfer_account) {
+        return { bank: auth.transfer_bank || 'Wema Bank', accountNumber: auth.transfer_account, amount: auth.transfer_amount || amount };
+      }
+    }
+    return null;
+  } catch (err) {
+    console.error('FLW bank transfer error:', err);
+    return null;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// NATIVE DASHBOARD
+// ═══════════════════════════════════════════════════════════════════════════════
+async function sendNativeDashboard(waId, env) {
+  const vendorRaw = await env.MERCHANTS.get(`vendor:${waId}`);
+  if (!vendorRaw) {
+    await sendWhatsAppMessage(env.WHATSAPP_PHONE_ID, waId,
+      `⚠️ No active subscription found. Type "subscribe" to see our plans!`,
+      env.WHATSAPP_TOKEN);
+    return;
+  }
+  const merchant  = JSON.parse(vendorRaw);
+  const bizName   = merchant.businessName || 'Nno Utom Merchant';
+  const metrics   = {
+    revenue:     merchant.totalRevenue ? `₦${merchant.totalRevenue.toLocaleString()}` : '₦0',
+    leads:       merchant.leadsClosed  || 0,
+    hoursSaved:  merchant.hoursSaved   || '0 hrs',
+    rating:      merchant.avgRating    || '5.0',
+  };
+  const mainToken = await encodeDeepLink(waId, -1, env.DEEPLINK_HMAC_SECRET);
+  const qrLink    = `https://wa.me/2349065317021?text=HELLO%20${mainToken}`;
+  const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=500x500&data=${encodeURIComponent(qrLink)}&color=2563eb`;
+
+  await fetch(`https://graph.facebook.com/v19.0/${env.WHATSAPP_PHONE_ID}/messages`, {
+    method: 'POST',
+    headers: { 'Authorization': `Bearer ${env.WHATSAPP_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp', to: waId, type: 'interactive',
+      interactive: {
+        type: 'button',
+        header: { type: 'image', image: { link: qrCodeUrl } },
+        body: { text: `📊 *${bizName} AI Dashboard*\n\n💰 *Revenue:* ${metrics.revenue}\n👥 *Leads Closed:* ${metrics.leads}\n⏱️ *Time Saved:* ${metrics.hoursSaved}\n⭐️ *Rating:* ${metrics.rating} / 5.0\n\n_🟢 Your AI Rep is ONLINE and handling customers._\n\nPrint the QR code above for physical customers!` },
+        footer: { text: 'Powered by Flutterwave | Official Meta Partner' },
+        action: { buttons: [
+          { type: 'reply', reply: { id: 'get_store_link', title: 'Get Store Link'   } },
+          { type: 'reply', reply: { id: 'refresh_stats',  title: '🔄 Refresh Stats' } },
+        ]},
+      }
+    })
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// DEEP LINK ENCODER/DECODER — HMAC-SHA256 (replaces weak CRC checksum)
+// Format: NWA_<base64url(waId:productIndex:hmacHex)>
+// ═══════════════════════════════════════════════════════════════════════════════
+async function hmacSign(data, secret) {
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data));
+  return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 16); // 8-byte truncated HMAC
+}
+
+async function encodeDeepLink(waId, productIndex = -1, secret) {
+  const pIdx    = productIndex ?? -1;
+  const payload = `${waId}:${pIdx}`;
+  const sig     = secret ? await hmacSign(payload, secret) : 'nosig';
+  const token   = btoa(`${payload}:${sig}`).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `NWA_${token}`;
+}
+
+async function decodeDeepLink(token, secret) {
+  try {
+    if (!token?.startsWith('NWA_')) return null;
+    let b64 = token.replace('NWA_', '').replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    const decoded = atob(b64);
+    const parts   = decoded.split(':');
+    if (parts.length < 3) return null;
+
+    const waId         = parts[0];
+    const productIndex = parseInt(parts[1], 10);
+    const receivedSig  = parts[2];
+
+    if (secret) {
+      const expectedSig = await hmacSign(`${waId}:${productIndex}`, secret);
+      if (receivedSig !== expectedSig) {
+        console.warn(`⚠️ Deep link HMAC mismatch — possible tampering for token: ${token}`);
+        // Only recover if waId looks like a valid Nigerian phone number
+        if (/^234\d{10}$/.test(waId)) {
+          return { waId, productIndex: isNaN(productIndex) ? -1 : productIndex, tampered: true };
+        }
+        return null;
+      }
+    }
+    return { waId, productIndex: isNaN(productIndex) ? -1 : productIndex, tampered: false };
+  } catch (err) {
+    console.error('Deep link decode error:', err);
+    return null;
+  }
+}

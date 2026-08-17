@@ -1,0 +1,38 @@
+{
+    "enableCompetitorAnalysis": false,
+    "includeWebResults": false,
+    "language": "en",
+    "locationQuery": "Akwa Ibom, Nigeria", 
+    "maxCompetitorsToAnalyze": 30,
+    "maxCrawledPlacesPerSearch": 200, 
+    "maximumLeadsEnrichmentRecords": 0,
+    "scrapeContacts": true, 
+    "scrapeDirectories": false,
+    "scrapeImageAuthors": false,
+    "scrapeOrderOnline": false,
+    "scrapePlaceDetailPage": false,
+    "scrapeReviewsPersonalData": false, 
+    "scrapeSocialMediaProfiles": {
+        "facebooks": false,
+        "instagrams": false,
+        "tiktoks": false,
+        "twitters": false,
+        "youtubes": false
+    },
+    "scrapeTableReservationProvider": false,
+    "searchStringsArray": [
+        "pharmacies",
+        "restaurants",
+        "buka food",
+        "chemists",
+        "mechanic shop",
+        "spare part vendors",
+        "cleaning",
+        "fumigation",
+        "copy writer",
+        "virtual assistance",
+        "solar panel"
+    ],
+    "skipClosedPlaces": true,
+    "verifyLeadsEnrichmentEmails": false
+}

@@ -1,0 +1,42 @@
+/* Tailwind v4 — must be first, no other @import before this */
+@import "tailwindcss";
+
+/* Custom design tokens — Tailwind v4 CSS-first configuration */
+@theme {
+  /* Brand palette — generates bg-utom-*, text-utom-*, etc. */
+  --color-utom-orange: #FF7A00;
+  --color-utom-green:  #16a34a;
+  --color-utom-slate:  #1e293b;
+  --color-utom-amber:  #f59e0b;
+  --color-utom-light:  #FFF6ED;
+
+  /* Legacy akwa-* (Review.tsx) */
+  --color-akwa-orange: #FF7A00;
+  --color-akwa-green:  #228B22;
+  --color-akwa-white:  #FFFFFF;
+  --color-akwa-light:  #FFF6ED;
+
+  /* Typography */
+  --font-sans: 'Inter', system-ui, sans-serif;
+}
+
+/* Global base — use raw CSS values here, NOT @apply with custom colors */
+@layer base {
+  body {
+    font-family: 'Inter', system-ui, sans-serif;
+    background-color: #FFF6ED;
+    color: #1e293b;
+  }
+}
+
+/* Utilities */
+@layer utilities {
+  .pb-safe-or-3 {
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  }
+  .scrollbar-hide::-webkit-scrollbar { display: none; }
+  .scrollbar-hide {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+}

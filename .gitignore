@@ -1,0 +1,40 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# ── SECURITY: Secret files — NEVER commit these ──────────────────────────────
+# Vite frontend environment — contains SUPABASE keys and API keys
+.env.local
+.env.*.local
+.env
+
+# Cloudflare Worker config — contains plaintext API secrets until migrated to
+# `npx wrangler secret put`. Once secrets are moved, wrangler.toml is safe to
+# commit (it will only contain KV bindings and cron triggers).
+nnoutom-worker/wrangler.toml
+
+# Wrangler state directories
+.wrangler/
+nnoutom-worker/.wrangler/
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

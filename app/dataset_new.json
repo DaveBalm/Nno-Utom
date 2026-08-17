@@ -1,0 +1,31 @@
+﻿Started: 2026-07-12 at 18:44:16
+Container URL: https://vs1vowuahmqp.runs.apify.net
+Build: 0.1.615 (latest) | Actor version: 0.1 (latest)
+Timeout: 36,000 seconds
+Memory: 1024 MB
+View on Apify Console: https://console.apify.com/actors/2Mdma1N6Fd0y3QEjR/runs/8jJ3eituAu7bKMu2F
+
+Apify call result: ABORTED
+
+Run: ABORTED
+Actor ID: 2Mdma1N6Fd0y3QEjR
+Run ID: 8jJ3eituAu7bKMu2F
+Build number: 0.1.615
+Dataset ID: 2OMsVOUtafJyG6oL0
+Key-value store ID: MJrQs7pZQ4nmxfYbn
+
+Run URL: https://console.apify.com/actors/2Mdma1N6Fd0y3QEjR/runs/8jJ3eituAu7bKMu2F
+Dataset URL: https://console.apify.com/storage/datasets/2OMsVOUtafJyG6oL0
+
+Reason:
+Aborted automatically after reaching the maximum cost of the run $2.01
+2026-07-12T17:45:05.561Z INFO  [Status message]: Finishing scraping because we reached max results --- https://www.google.com/maps/search/auto%20mechanic/@4.852142503086236,7.767438190639688,12z?hl=en
+2026-07-12T17:45:08.287Z INFO  [Status message]: Finishing scraping because we reached max results --- https://www.google.com/maps/search/bakers/@4.852142503086236,7.767438190639688,12z?hl=en
+2026-07-12T17:45:09.914Z INFO  📊 371 places scraped | unique: 371 | duplicate: 182 | seen: 838 | searchPages: 34 | paginations: 78 | hotMapSegments: 79 | outOfLocation: 284
+2026-07-12T17:45:10.003Z INFO  HttpCrawler: Final request statistics: {"requestsFinished":34,"requestsFailed":0,"retryHistogram":[34],"requestAvgFailedDurationMillis":null,"requestAvgFinishedDurationMillis":4167,"requestsFinishedPerMinute":41,"requestsFailedPerMinute":0,"requestTotalDurationMillis":141685,"requestsTotal":34,"crawlerRuntimeMillis":49749}
+2026-07-12T17:45:10.006Z INFO  HttpCrawler: Finished! Total 34 requests: 34 succeeded, 0 failed. {"terminal":true}
+2026-07-12T17:45:10.327Z INFO  📊 371 places scraped | unique: 371 | duplicate: 182 | seen: 838 | searchPages: 34 | paginations: 78 | hotMapSegments: 79 | outOfLocation: 284
+2026-07-12T17:45:10.329Z INFO  [Status message]: Scraping finished. You can view all scraped places laid out on a map on: https://api.apify.com/v2/key-value-stores/MJrQs7pZQ4nmxfYbn/records/results-map?signature=11JtfvntnwoEeFQOOTojP. It can take some time to fully load for large datasets.
+2026-07-12T17:45:14.755Z ACTOR: The Actor run was aborted by the user.
+2026-07-12T17:45:14.757Z ACTOR: Actor run will be killed gracefully. It has 30 seconds to persist state.
+2026-07-12T17:45:14.759Z ACTOR: Notifying Actor process about persisting state.

@@ -1,0 +1,31 @@
+﻿Started: 2026-07-12 at 23:10:35
+Container URL: https://h7xyqggztwyf.runs.apify.net
+Build: 0.1.615 (latest) | Actor version: 0.1 (latest)
+Timeout: 36,000 seconds
+Memory: 1024 MB
+View on Apify Console: https://console.apify.com/actors/2Mdma1N6Fd0y3QEjR/runs/8ioP1C9ywMLL50nEZ
+
+Apify call result: ABORTED
+
+Run: ABORTED
+Actor ID: 2Mdma1N6Fd0y3QEjR
+Run ID: 8ioP1C9ywMLL50nEZ
+Build number: 0.1.615
+Dataset ID: FMPi5WohapZobFMec
+Key-value store ID: wLF2Sj7CQxw6OOSoz
+
+Run URL: https://console.apify.com/actors/2Mdma1N6Fd0y3QEjR/runs/8ioP1C9ywMLL50nEZ
+Dataset URL: https://console.apify.com/storage/datasets/FMPi5WohapZobFMec
+
+Reason:
+Finished! Total 108 requests: 108 succeeded, 0 failed.
+2026-07-12T22:12:10.790Z INFO  📊 852 places scraped | unique: 852 | duplicate: 980 | seen: 2378 | searchPages: 108 | paginations: 231 | hotMapSegments: 253 | outOfLocation: 538
+2026-07-12T22:12:10.939Z INFO  🔍 [auto mechanic][4.5785|8.3165][SCROLL: 2]: Search page scraped: 1 unique, 2 duplicate, 20 seen, 2 paginations, 17 outOfLocation. No more places found on this page. (no next cursor) --- https://www.google.com/maps/search/auto%20mechanic/@4.578450409258711,8.316486228080937,12z?hl=en
+2026-07-12T22:12:11.167Z INFO  🔍 [loctician][4.5785|8.0420][SCROLL: 2]: Search page scraped: 20 duplicate, 20 seen, 2 paginations. No more places found on this page. (no next cursor) --- https://www.google.com/maps/search/loctician/@4.578450409258711,8.041962209360312,12z?hl=en
+2026-07-12T22:12:11.396Z INFO  🔍 [fashion designer][4.5785|8.3165][SCROLL: 2]: Search page scraped: 9 unique, 6 duplicate, 22 seen, 2 paginations, 7 outOfLocation. No more places found on this page. (no next cursor) --- https://www.google.com/maps/search/fashion%20designer/@4.578450409258711,8.316486228080937,12z?hl=en
+2026-07-12T22:12:12.368Z INFO  🔍 [car wash][4.5785|8.3165][SCROLL: 2]: Search page scraped: 9 unique, 3 duplicate, 20 seen, 2 paginations, 8 outOfLocation. No more places found on this page. (no next cursor) --- https://www.google.com/maps/search/car%20wash/@4.578450409258711,8.316486228080937,12z?hl=en
+2026-07-12T22:12:12.559Z INFO  🔍 [spa and massage][4.5785|8.0420][SCROLL: 2]: Search page scraped: 27 duplicate, 27 seen, 2 paginations. No more places found on this page. (no next cursor) --- https://www.google.com/maps/search/spa%20and%20massage/@4.578450409258711,8.041962209360312,12z?hl=en
+2026-07-12T22:12:13.076Z INFO  🔍 [private chef][4.5785|8.0420][SCROLL: 1]: Search page scraped: 17 duplicate, 20 seen, 1 paginations, 3 outOfLocation. No more places found on this page. (no next cursor) --- https://www.google.com/maps/search/private%20chef/@4.578450409258711,8.041962209360312,12z?hl=en
+2026-07-12T22:12:13.118Z INFO  🔍 [event caterer][4.5785|8.0420][SCROLL: 2]: Search page scraped: 22 duplicate, 23 seen, 2 paginations, 1 outOfLocation. No more places found on this page. (no next cursor) --- https://www.google.com/maps/search/event%20caterer/@4.578450409258711,8.041962209360312,12z?hl=en
+2026-07-12T22:12:13.394Z INFO  🔍 [cake baker][4.5785|8.0420][SCROLL: 2]: Search page scraped: 22 duplicate, 23 seen, 2 paginations, 1 outOfLocation. No more places found on this page. (no next cursor) --- https://www.google.com/maps/search/cake%20baker/@4.578450409258711,8.041962209360312,12z?hl=en
+2026-07-12T22:12:14.057Z INFO  🔍 [barber shop][4.5785|8.0420][SCROLL: 2]: Search page scraped: 1 unique, 39 duplicate, 40 seen, 2 paginations. No more places found on this page. (no next cursor) --- https://www.google.com/maps/search/barber%20shop/@4.578450409258711,8.041962209360312,12z?hl=en

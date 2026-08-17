@@ -1,0 +1,227 @@
+# Nno Utom Project Architecture Update
+
+## 1. Entire Project Architecture
+
+The Nno Utom project is built on a 100% serverless, edge-native architecture, segmented into three main pillars: Frontend Application, AI-Powered WhatsApp Webhook Microservice, and State Management.
+
+**Frontend Application (Public Directory):**
+- **Tech Stack:** React 19, TypeScript, Vite 8, and Tailwind CSS v4.
+- **Hosting:** Deployed on Cloudflare Pages (`nnoutom.pages.dev`).
+- **Features:** A conversational UI shell simulating an AI assistant (Utom Agent), offline PWA capabilities powered by Workbox, IndexedDB (`db.ts`) for last-search caching, and programmatic SEO (`/find/*` static pages). 
+
+**NWA Webhook Microservice (WhatsApp Agent):**
+- **Runtime:** Cloudflare Workers (V8 Isolates) providing global edge presence with zero cold starts. Located in `nnoutom-worker/`.
+- **AI Brain:** Utilizes Groq (LLaMA 3.3 70B Versatile) as the primary engine with Google Gemini 2.0 Flash as a secondary fallback. The system relies heavily on JSON-mode enforcement for intent parsing and action orchestration.
+- **Payments:** Flutterwave and Paystack integrations for recurring subscription plans and one-time checkouts, directly linked via Native WhatsApp Interactive Messages.
+
+**State Management & Database:**
+- **Cloudflare KV:** Acts as the primary state store containing four namespaces:
+  1. `SESSIONS`: Stores conversational history and shopping cart context for active WhatsApp numbers.
+  2. `MERCHANTS`: Stores vendor identity, tone of voice, product catalogs (Edge RAG), and subscription status.
+  3. `PIPELINE`: Used for the revenue recovery engine (abandoned leads/carts).
+  4. `LOGS`: Stores AI execution evidence and metrics.
+- **Supabase:** Provisioned for leads tracking and data persistence on web-originated inquiries.
+
+---
+
+## 2. Public Search Directory (Data Retrieval & Display)
+
+The frontend search directory operates primarily on the client side to provide a high-performance, offline-capable experience:
+
+**How It Gets Data:**
+- The dataset is a merged JSON file (`public/nno_utom_tagged.json`) containing 1,673 artisan records. 
+- It is loaded via `src/lib/dataset.ts`. Instead of a traditional database, the entire tagged JSON payload is served statically over CDN.
+- The `orchestrator.ts` parses user queries using a 60+ synonym map to deduce canonical categories and tags.
+- The engine searches against the `tags[]` array on each artisan record.
+
+**How It Displays Data (Enlisted Info):**
+- Data is rendered within a conversational interface using components like `ChatCanvas`, `ArtisanList`, and `ArtisanCard`.
+- **Proximity Sorting:** Results are sorted nearest-first utilizing GPS haversine logic (`src/lib/geo.ts`) which calculates the user's coordinates against the artisans'.
+- **Enlisted Info Shown:** The UI displays the artisan's business name, category, verified badges, proximity ("X km away"), and provides Quick Actions such as a WhatsApp Contact button.
+- **Pagination & Ads:** It shows 5 results at a time with a staggered agentic reveal animation. An ad slot (`InFeedAdSlot`) is strategically inserted after every 2nd card without causing layout shift. Clicking "More results" fetches the next batch.
+
+---
+
+## 3. How the WhatsApp Agent Works
+
+The WhatsApp bot (Utom Agent) operates natively via the Meta WhatsApp Cloud API v19.0 and is completely managed by the Cloudflare Worker microservice. 
+
+**Workflow:**
+1. **Webhook Reception:** Meta sends a JSON payload to `POST /webhook`. The worker immediately returns a 200 OK to prevent Meta from retrying, utilizing `ctx.waitUntil(handleMessage())` to process the payload in the background.
+2. **Context Retrieval:** The worker looks up `session:{from}` in the Cloudflare KV (`SESSIONS`) to retrieve the last 40 turns of chat history and the user's cart state.
+3. **AI Evaluation (Edge RAG):** The history, cart, and the new message are injected into a dynamic system prompt. (Upcoming logic will also pull the vendor's catalog and tone from the `MERCHANTS` KV for Multi-Tenant Edge RAG).
+4. **Action Determination:** The prompt is dispatched to Groq (LLaMA 3.3) which is instructed to return a JSON response containing `reply` and `action`.
+5. **Routing & Execution:**
+   - Action `chat`: Standard AI text reply via WhatsApp.
+   - Action `view_dashboard`: Uses `sendNativeDashboard()` to generate an Interactive Message with an image header (a generated QR code), hardcoded stats, and quick-reply buttons.
+   - Action `checkout` / `subscribe_business`: Calls `createFlutterwaveLink()` and generates a WhatsApp Interactive CTA URL button directly pointing to the payment gateway.
+6. **Persistence:** The updated chat history is written back to the `SESSIONS` KV and execution telemetry is saved to `LOGS` KV.
+7. **Post-Payment Lifecycle:** Once a payment completes, Flutterwave fires a webhook to `/flutterwave-webhook`, prompting the Worker to initiate a follow-up WhatsApp message to build the vendor's profile.
+
+---
+
+## 4. Entire Directory Structure
+
+Below is the complete tree representation of the codebase, omitting dependency folders like `node_modules` and build directories:
+
+Nno Utom/
+    .env.local
+    .gitignore
+    .oxlintrc.json
+    AutoRep - AI-Powered Facebook Comment Automation.pdf
+    categories.json
+    categories_public.json
+    CHANGELOG.md
+    DEVSTATE.md
+    extract_pharmacy.py
+    favicon.png
+    flutterwave-keys (2).txt
+    Gemini_Generated_Image_yubis8yubis8yubi.png
+    generate_tree.py
+    gsearch.html
+    index.html
+    package-lock.json
+    package.json
+    pharmacy.vcf
+    postcss.config.js
+    README.md
+    state_of_codebase.md
+    SUPABASE_RLS_SETUP.sql
+    tailwind.config.js
+    tree_output.txt
+    tree_utf8.txt
+    tsconfig.app.json
+    tsconfig.json
+    tsconfig.node.json
+    UPDATE1.TXT
+    vite.config.ts
+    app/
+        .env
+        apify-input.json
+        dataset.json
+        dataset_new.json
+        dataset_new2.json
+        generate_vcf.cjs
+        index.html
+        NnoUtom_Contacts.vcf
+        package-lock.json
+        package.json
+        postcss.config.js
+        tailwind.config.js
+        vite.config.js
+        public/
+            autorep-logo.png
+            firebase-messaging-sw.js
+            logo.png
+        scraper3/
+            apify-input.json
+            dataset_new3.json
+        src/
+            App.jsx
+            firebase.js
+            index.css
+            main.jsx
+            api/
+                client.js
+            components/
+                UtomBot/
+                    AdSlots.jsx
+                    ArtisanCard.jsx
+                    ArtisanList.jsx
+                    ChatCanvas.jsx
+                    LeadCaptureSheet.jsx
+                    MessageBubble.jsx
+                    QuickActionsTray.jsx
+                    SourcingLoader.jsx
+                    SponsoredAdSlot.jsx
+            context/
+                AuthContext.jsx
+            data/
+                dataset.json
+            pages/
+                AdminDashboard.jsx
+                ConsultationFile.jsx
+                DoctorDashboard.jsx
+                Login.jsx
+                ReceptionistDashboard.jsx
+                ServiceDirectory.jsx
+            utils/
+                agentEngine.js
+                distance.js
+                geminiEngine.js
+    custom ads sets/
+        898034577_1784565786583416.jpg
+        Flyer 1.png
+        IMG-20260321-WA0011.jpg
+    functions/
+        api/
+            chat.js
+        find/
+            [[slug]].js
+    Nno utom data set/
+        Cleaned_Contacts.csv
+        dataset_google-maps-extractor_2026-07-12_15-55-48-852 (1).json
+        dataset_google-maps-extractor_2026-07-12_15-55-48-852.json
+        dataset_google-maps-extractor_2026-07-12_17-45-05-322.json
+        NnoUtom_Contacts.vcf
+        NnoUtom_Contacts_All.vcf
+        nno_utom_merged.json
+    nnoutom-worker/
+        package-lock.json
+        package.json
+        set-secrets.mjs
+        test.txt
+        test_payment.js
+        test_webhook.js
+        wrangler.toml
+        src/
+            index.js
+    public/
+        autorep-logo.png
+        googlee5daa2be6ec8748b.html
+        nno-utom-logo.png
+        nno_utom_merged.json
+        nno_utom_tagged.json
+        sitemap.xml
+        _redirects
+        custom-ads/
+            898034577_1784565786583416.jpg
+            Flyer 1.png
+            IMG-20260321-WA0011.jpg
+    scripts/
+        enrich_apify.js
+        generate_sitemap.js
+        merge_local.js
+        run_scraper.js
+        tag_dataset.js
+    src/
+        App.css
+        App.tsx
+        index.css
+        main.tsx
+        QRGenerator.tsx
+        Review.tsx
+        assets/
+        components/
+            UtomBot/
+                AdSlots.jsx
+                ArtisanCard.jsx
+                ArtisanChatUI.jsx
+                ArtisanList.jsx
+                ArtisanOnboardingForm.jsx
+                ChatCanvas.jsx
+                LeadCaptureSheet.jsx
+                MessageBubble.jsx
+                QuickActionsTray.jsx
+                ReviewSheet.jsx
+                SourcingLoader.jsx
+                SponsoredAdSlot.jsx
+                StreamingBubble.jsx
+                SubscriptionPitch.jsx
+        lib/
+            dataset.ts
+            db.ts
+            geo.ts
+            orchestrator.ts
+            supabase.ts
+    webhook/
